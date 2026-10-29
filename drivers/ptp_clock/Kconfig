@@ -13,6 +13,7 @@ rsource "Kconfig.native"
 rsource "Kconfig.nxp_enet"
 rsource "Kconfig.nxp_enet_qos"
 rsource "Kconfig.nxp_netc"
+rsource "Kconfig.sy1xx"
 # zephyr-keep-sorted-stop
 
 config PTP_CLOCK_INIT_PRIORITY
