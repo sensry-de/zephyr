@@ -182,6 +182,8 @@ Libraries / Subsystems
     containing pixel data and electrical offsets for image processing.
     Video clients can select whole-number frame rates from 1 fps up to the
     configured maximum, which defaults to 7 fps.
+  * A virtual video device corrects electrical offsets and reorders HTPA raw frames
+    to produce signed 16-bit samples.
 
 * Network buffers
 
