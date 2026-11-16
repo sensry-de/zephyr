@@ -184,6 +184,8 @@ Libraries / Subsystems
     configured maximum, which defaults to 7 fps.
   * A virtual video device corrects electrical offsets and reorders HTPA raw frames
     to produce signed 16-bit samples.
+  * HTPA video devices correct and reorder raw frames, then provide signed samples,
+    histogram-scaled grayscale, or false-color RGB565 output.
 
 * Network buffers
 
