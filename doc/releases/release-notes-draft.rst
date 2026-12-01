@@ -90,6 +90,8 @@ Libraries / Subsystems
     applications that use the first result now connect over IPv6 when it is
     usable. :kconfig:option:`CONFIG_NET_SOCKETS_DNS_PREFER_IPV4` restores the
     preference of IPv4, see the :ref:`migration guide <migration_4.6>`.
+  * The :dtcompatible:`sensry,sy1xx-mac` driver uses dedicated hardware transmit bins to
+    timestamp event frames for two-step PTP and gPTP. A delayed worker polls for completion.
   * Added the :ref:`STUN <stun_interface>` library, a codec for the messages of
     :rfc:`8489` with the attributes of ICE (:rfc:`8445`): parsing, building,
     MESSAGE-INTEGRITY, FINGERPRINT and the address attributes.
