@@ -220,6 +220,8 @@ Libraries / Subsystems
     MESSAGE-INTEGRITY, FINGERPRINT and the address attributes. A device finds out
     its public address with the Binding transaction, the blocking socket client
     or the ``net stun`` shell commands.
+  * The :dtcompatible:`sensry,sy1xx-mac` driver uses dedicated hardware transmit bins to
+    timestamp event frames for two-step PTP and gPTP. A delayed worker polls for completion.
 
   * QUIC: an application can reset the sending part of a stream with an application error
     code, and read the code the peer reset a stream with, through the
