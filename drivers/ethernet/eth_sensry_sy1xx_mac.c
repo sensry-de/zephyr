@@ -201,7 +201,7 @@ static void sy1xx_mac_ptp_tx_capture(struct sy1xx_ptp_tx_context *tx, uintptr_t 
 		}
 
 		/* Order the timestamp reads before acknowledging DONE. */
-		__asm__ volatile("fence ir, ow" ::: "memory");
+		compiler_barrier();
 		sys_write32(bit, base + SY1XX_TSYNC_PTP_TX_DONE);
 	}
 }
@@ -212,7 +212,6 @@ static void sy1xx_mac_ptp_tx_work(struct k_work *work)
 		CONTAINER_OF(k_work_delayable_from_work(work), struct sy1xx_ptp_tx_context, work);
 	const struct sy1xx_mac_dev_config *cfg = tx->dev->config;
 	int64_t now = k_uptime_get();
-	int64_t next_deadline = INT64_MAX;
 	k_spinlock_key_t key = k_spin_lock(&tx->lock);
 
 	if (tx->running) {
@@ -259,18 +258,11 @@ static void sy1xx_mac_ptp_tx_work(struct k_work *work)
 	}
 
 	key = k_spin_lock(&tx->lock);
-	if (tx->completed == 0U) {
-		for (uint32_t bin = 0U; bin < SY1XX_TSYNC_TX_BIN_COUNT; bin++) {
-			if (tx->bins[bin].pkt != NULL) {
-				next_deadline = MIN(next_deadline, tx->bins[bin].deadline);
-			}
-		}
-
-		if (next_deadline != INT64_MAX) {
-			int64_t delay = MAX(0, next_deadline - k_uptime_get());
-
-			(void)k_work_reschedule(&tx->work,
-						K_MSEC(MIN(delay, SY1XX_PTP_TX_POLL_MS)));
+	if (tx->running) {
+		if (tx->completed != 0U) {
+			(void)k_work_reschedule(&tx->work, K_NO_WAIT);
+		} else if (tx->allocated != 0U) {
+			(void)k_work_reschedule(&tx->work, K_MSEC(SY1XX_PTP_TX_POLL_MS));
 		}
 	}
 	k_spin_unlock(&tx->lock, key);
@@ -504,8 +496,8 @@ static int sy1xx_mac_ptp_send(const struct device *dev, struct net_pkt *pkt)
 
 	sys_write32((uint32_t)len, base + SY1XX_TSYNC_TX_BIN_LEN(bin));
 	tx->bins[bin].deadline = k_uptime_get() + SY1XX_PTP_TX_TIMEOUT_MS;
-	/* Order the bin contents and packet reference before the MMIO trigger. */
-	__asm__ volatile("fence iorw, iorw" ::: "memory");
+	/* Read back from the PTP block before triggering transmission. */
+	(void)sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
 	sys_write32(BIT(bin), base + SY1XX_TSYNC_PTP_TX_TRIG);
 	(void)k_work_schedule(&tx->work, K_MSEC(SY1XX_PTP_TX_POLL_MS));
 	k_spin_unlock(&tx->lock, key);

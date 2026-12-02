@@ -23,6 +23,7 @@
 			reg = <0>;
 			riscv,isa-base = "rv32i";
 			riscv,isa-extensions = "i", "m", "c", "zicsr";
+			riscv,isa-omissions = "fence";
 			status = "okay";
 		};
 	};
