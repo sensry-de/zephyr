@@ -687,8 +687,6 @@ static int sy1xx_mac_low_level_send(const struct device *dev, uint8_t *tx, uint1
 		return -EINVAL;
 	}
 
-	return 0;
-
 	/* copy data to dma buffer */
 	memcpy(data->dma_buffers->tx, tx, len);
 
