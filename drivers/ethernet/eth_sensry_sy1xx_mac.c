@@ -201,54 +201,49 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 	uint32_t bit = BIT(bin);
 	int64_t deadline = k_uptime_get() + SY1XX_PTP_TX_TIMEOUT_MS;
 	int64_t next_timestamp_log = 0;
+	bool completed = false;
 	bool sent = false;
 
 	while (true) {
 		uint32_t status = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
-		uint32_t done;
+		uint32_t done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
 		int64_t now = k_uptime_get();
 
+		if (!sent) {
+			sy1xx_mac_ptp_tx_ack_done(base, bit, done);
+		} else if (!completed && (done & bit) != 0U) {
+			uint32_t ts_lo = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_LO(bin));
+			uint32_t ts_hi = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_HI(bin));
+
+			LOG_INF("PTP TX test pass %u bin %u observed DONE=%08x timestamp=0x%08x%08x",
+				pass, bin, done, ts_hi, ts_lo);
+			sy1xx_mac_ptp_tx_ack_done(base, bit, done);
+			completed = true;
+			status = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
+			done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
+		}
+
 		if (sent && now >= next_timestamp_log) {
-			uint32_t done_snapshot = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
 			uint32_t ts_lo = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_LO(bin));
 			uint32_t ts_hi = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_HI(bin));
 
 			LOG_INF("PTP TX test pass %u bin %u waiting: STS=%08x DONE=%08x "
 				"timestamp=0x%08x%08x",
-				pass, bin, status, done_snapshot, ts_hi, ts_lo);
+				pass, bin, status, done, ts_hi, ts_lo);
 			next_timestamp_log = now + SY1XX_PTP_TX_TS_LOG_MS;
 		}
 
-		if (sent && (status & bit) != 0U && now < deadline) {
-			k_sleep(K_MSEC(SY1XX_PTP_TX_POLL_MS));
-			continue;
-		}
-
-		done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
-		if (sent && (done & bit) != 0U) {
-			uint32_t ts_lo = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_LO(bin));
-			uint32_t ts_hi = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_HI(bin));
-			uint32_t status_after_ack;
-			uint32_t done_after_ack;
-
-			sy1xx_mac_ptp_tx_ack_done(base, bit, done);
-			status_after_ack = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
-			done_after_ack = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
+		if (completed && ((status & bit) == 0U || now >= deadline)) {
 			if ((status & bit) != 0U) {
 				LOG_WRN("PTP TX test pass %u bin %u STS wait timed out: "
 					"STS=%08x DONE=%08x",
 					pass, bin, status, done);
 			}
-			LOG_INF("PTP TX test pass %u bin %u succeeded: observed DONE=%08x, "
-				"after ack STS=%08x DONE=%08x timestamp=0x%08x%08x",
-				pass, bin, done, status_after_ack, done_after_ack, ts_hi, ts_lo);
+			LOG_INF("PTP TX test pass %u bin %u succeeded", pass, bin);
 			return 0;
 		}
-		if (!sent) {
-			sy1xx_mac_ptp_tx_ack_done(base, bit, done);
-		}
 
-		if (k_uptime_get() >= deadline) {
+		if (now >= deadline) {
 			const char *reason;
 
 			if (!sent) {
@@ -461,6 +456,7 @@ static int sy1xx_mac_start(const struct device *dev, struct net_if *iface __unus
 		uint32_t version = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_VERSION);
 		uint32_t control = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_CR);
 		uint32_t status = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_SR);
+		uint32_t done;
 		k_spinlock_key_t key;
 		bool link_is_up;
 
@@ -469,6 +465,10 @@ static int sy1xx_mac_start(const struct device *dev, struct net_if *iface __unus
 		key = k_spin_lock(&tx->lock);
 		link_is_up = data->link_is_up;
 
+		sys_write32(0U, cfg->ctrl_addr + SY1XX_TSYNC_PTP_TX_TRIG);
+		done = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_PTP_TX_DONE) &
+		       SY1XX_TSYNC_TX_BIN_MASK;
+		sys_write32(done, cfg->ctrl_addr + SY1XX_TSYNC_PTP_TX_DONE);
 		sys_clear_bits(cfg->ctrl_addr + SY1XX_TSYNC_CR, SY1XX_TSYNC_CR_TXIE);
 		tx->running = true;
 		k_spin_unlock(&tx->lock, key);
