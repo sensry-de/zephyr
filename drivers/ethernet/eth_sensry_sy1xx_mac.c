@@ -128,16 +128,6 @@ struct sy1xx_mac_dev_data {
 	struct net_if *iface;
 };
 
-static bool sy1xx_mac_traffic_allowed(struct sy1xx_mac_dev_data *data)
-{
-#if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
-	return atomic_get(&data->ptp_tx.test_passed) != 0;
-#else
-	ARG_UNUSED(data);
-	return true;
-#endif
-}
-
 /* prototypes */
 static int sy1xx_mac_set_promiscuous_mode(const struct device *dev, bool promiscuous_mode);
 static int sy1xx_mac_set_config(const struct device *dev,
@@ -155,7 +145,7 @@ static uint32_t sy1xx_mac_ptp_tx_unavailable(uintptr_t base)
 	return status | done;
 }
 
-/* Caller holds the TX lock. */
+/* The test thread owns the PTP TX bins. */
 static int sy1xx_mac_ptp_tx_fill_bin(uintptr_t base, uint32_t bin, const uint8_t *frame,
 				    size_t len)
 {
@@ -198,24 +188,28 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 	bool sent = false;
 
 	while (true) {
-		k_spinlock_key_t key = k_spin_lock(&tx->lock);
-		uint32_t status;
-		uint32_t done;
+		uint32_t status = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
+		uint32_t done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
 
-		status = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
-		done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
 		if (sent && (status & bit) == 0U && (done & bit) != 0U) {
 			sys_write32(bit, base + SY1XX_TSYNC_PTP_TX_DONE);
-			k_spin_unlock(&tx->lock, key);
 			LOG_INF("PTP TX test pass %u bin %u succeeded: STS=%08x DONE=%08x",
 				pass, bin, status, done);
 			return 0;
 		}
 
 		if (k_uptime_get() >= deadline) {
-			k_spin_unlock(&tx->lock, key);
-			LOG_ERR("PTP TX test pass %u bin %u timed out: STS=%08x DONE=%08x",
-				pass, bin, status, done);
+			const char *reason;
+
+			if (!sent) {
+				reason = "TX was never triggered";
+			} else if ((status & bit) != 0U) {
+				reason = "bin still busy after trigger";
+			} else {
+				reason = "DONE bit not set after trigger";
+			}
+			LOG_ERR("PTP TX test pass %u bin %u timed out: %s (STS=%08x DONE=%08x)",
+				pass, bin, reason, status, done);
 			return -ETIMEDOUT;
 		}
 
@@ -237,7 +231,6 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 			}
 		}
 
-		k_spin_unlock(&tx->lock, key);
 		k_sleep(K_MSEC(SY1XX_PTP_TX_POLL_MS));
 	}
 }
@@ -708,10 +701,6 @@ static int sy1xx_mac_send(const struct device *dev, struct net_pkt *pkt)
 	uint32_t retries_left;
 	struct net_buf *frag;
 
-	if (!sy1xx_mac_traffic_allowed(data)) {
-		return -EAGAIN;
-	}
-
 	if (net_pkt_get_len(pkt) > SY1XX_MAC_MAX_PACKET_LEN) {
 		LOG_ERR("tx buffer overflow");
 		return -ENOMEM;
@@ -729,10 +718,6 @@ static int sy1xx_mac_send(const struct device *dev, struct net_pkt *pkt)
 	}
 
 	for (retries_left = SY1XX_MAC_MAX_TX_RETRIES; retries_left > 0U; retries_left--) {
-		if (!sy1xx_mac_traffic_allowed(data)) {
-			ret = -EAGAIN;
-			break;
-		}
 		ret = sy1xx_mac_low_level_send(dev, data->temp.tx, data->temp.tx_len);
 		if (ret != -EBUSY) {
 			if (ret != 0) {
@@ -753,10 +738,6 @@ static int sy1xx_mac_receive_data(const struct device *dev, uint8_t *rx, uint16_
 	struct net_pkt *rx_pkt;
 	int ret;
 
-	if (!sy1xx_mac_traffic_allowed(data)) {
-		return 0;
-	}
-
 	rx_pkt = net_pkt_alloc_with_buffer(data->iface, len, NET_AF_UNSPEC, 0, K_FOREVER);
 	if (rx_pkt == NULL) {
 		LOG_ERR("rx packet allocation failed");
@@ -771,10 +752,6 @@ static int sy1xx_mac_receive_data(const struct device *dev, uint8_t *rx, uint16_
 	}
 
 	/* register new packet in stack */
-	if (!sy1xx_mac_traffic_allowed(data)) {
-		net_pkt_unref(rx_pkt);
-		return 0;
-	}
 	ret = net_recv_data(data->iface, rx_pkt);
 	if (ret) {
 		LOG_ERR("rx packet registration failed");
