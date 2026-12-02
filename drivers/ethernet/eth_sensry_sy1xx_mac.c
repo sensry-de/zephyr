@@ -85,7 +85,9 @@ struct sy1xx_ptp_tx_context {
 	const struct device *dev;
 	uint32_t allocated;
 	uint32_t completed;
+	uint32_t test_next_bin;
 	bool running;
+	bool test_waiting;
 	struct sy1xx_ptp_tx_bin bins[SY1XX_TSYNC_TX_BIN_COUNT];
 };
 #endif
@@ -263,6 +265,9 @@ static void sy1xx_mac_ptp_tx_work(struct k_work *work)
 
 		slot->pkt = NULL;
 		diagnostic = slot->diagnostic;
+		if (diagnostic) {
+			tx->test_waiting = false;
+		}
 		if (!complete) {
 			uint32_t status = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_PTP_TX_STS);
 			uint32_t done = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_PTP_TX_DONE);
@@ -276,6 +281,9 @@ static void sy1xx_mac_ptp_tx_work(struct k_work *work)
 				diagnostic ? " test" : "", bin, status, done, allocated, completed);
 			sy1xx_mac_dump_shaper(cfg->ctrl_addr);
 			net_pkt_unref(pkt);
+			if (diagnostic) {
+				(void)k_work_submit(&tx->test_work);
+			}
 			continue;
 		}
 
@@ -296,6 +304,9 @@ static void sy1xx_mac_ptp_tx_work(struct k_work *work)
 		}
 
 		net_pkt_unref(pkt);
+		if (diagnostic) {
+			(void)k_work_submit(&tx->test_work);
+		}
 	}
 
 	key = k_spin_lock(&tx->lock);
@@ -327,6 +338,8 @@ static void sy1xx_mac_ptp_tx_flush(const struct device *dev, bool stop)
 	}
 	tx->allocated &= ~tx->completed;
 	tx->completed = 0U;
+	tx->test_next_bin = 0U;
+	tx->test_waiting = false;
 	k_spin_unlock(&tx->lock, key);
 
 	if (stop) {
@@ -482,6 +495,7 @@ static int sy1xx_mac_ptp_send(const struct device *dev, struct net_pkt *pkt, uin
 	uint32_t shift = 0U;
 	uint32_t unavailable;
 	uint32_t bin;
+	bool diagnostic = bin_mask != SY1XX_TSYNC_TX_BIN_MASK;
 	uintptr_t addr;
 	k_spinlock_key_t key;
 
@@ -500,6 +514,10 @@ static int sy1xx_mac_ptp_send(const struct device *dev, struct net_pkt *pkt, uin
 		k_spin_unlock(&tx->lock, key);
 		return -ENETDOWN;
 	}
+	if (diagnostic && tx->test_next_bin != find_lsb_set(bin_mask)) {
+		k_spin_unlock(&tx->lock, key);
+		return -ECANCELED;
+	}
 
 	sy1xx_mac_ptp_tx_capture(tx, base);
 	if (tx->completed != 0U) {
@@ -517,7 +535,10 @@ static int sy1xx_mac_ptp_send(const struct device *dev, struct net_pkt *pkt, uin
 
 	tx->allocated |= BIT(bin);
 	tx->bins[bin].pkt = net_pkt_ref(pkt);
-	tx->bins[bin].diagnostic = bin_mask != SY1XX_TSYNC_TX_BIN_MASK;
+	tx->bins[bin].diagnostic = diagnostic;
+	if (diagnostic) {
+		tx->test_waiting = true;
+	}
 
 	addr = base + SY1XX_TSYNC_TX_BIN_BASE(bin);
 	for (const struct net_buf *frag = pkt->buffer; frag != NULL; frag = frag->frags) {
@@ -560,13 +581,31 @@ static void sy1xx_mac_ptp_tx_bin_test(struct k_work *work)
 	/* Local experimental EtherType. */
 	sys_put_be16(0x88B5U, &frame[header_len - sizeof(uint16_t)]);
 
-	LOG_INF("PTP TX bin test starting on %s", tx->dev->name);
-	for (uint32_t bin = 0U; bin < SY1XX_TSYNC_TX_BIN_COUNT; bin++) {
-		size_t len = NET_ETH_MINIMAL_FRAME_SIZE + 13U * bin;
-		struct net_pkt *pkt = net_pkt_alloc_with_buffer(data->iface, len, AF_UNSPEC, 0,
-							       K_NO_WAIT);
+	for (;;) {
+		k_spinlock_key_t key = k_spin_lock(&tx->lock);
+		uint32_t bin;
+		size_t len;
+		struct net_pkt *pkt;
 		int ret;
 
+		if (!tx->running || !data->link_is_up || tx->test_waiting ||
+		    tx->test_next_bin > SY1XX_TSYNC_TX_BIN_COUNT) {
+			k_spin_unlock(&tx->lock, key);
+			return;
+		}
+		bin = tx->test_next_bin++;
+		k_spin_unlock(&tx->lock, key);
+
+		if (bin == SY1XX_TSYNC_TX_BIN_COUNT) {
+			LOG_INF("PTP TX bin test finished on %s", tx->dev->name);
+			return;
+		}
+		if (bin == 0U) {
+			LOG_INF("PTP TX bin test starting on %s", tx->dev->name);
+		}
+
+		len = NET_ETH_MINIMAL_FRAME_SIZE + 13U * bin;
+		pkt = net_pkt_alloc_with_buffer(data->iface, len, AF_UNSPEC, 0, K_NO_WAIT);
 		if (pkt == NULL) {
 			LOG_ERR("PTP TX test bin %u: packet allocation failed (%zu bytes)",
 				bin, len);
@@ -587,9 +626,9 @@ static void sy1xx_mac_ptp_tx_bin_test(struct k_work *work)
 			LOG_INF("PTP TX test bin %u queued: len=%zu payload=%02x %02x %02x",
 				bin, len, frame[header_len], frame[header_len + 1U],
 				frame[header_len + 2U]);
-		} else {
-			LOG_ERR("PTP TX test bin %u: submit failed (%d), len=%zu", bin, ret, len);
+			return;
 		}
+		LOG_ERR("PTP TX test bin %u: submit failed (%d), len=%zu", bin, ret, len);
 	}
 }
 #endif /* CONFIG_PTP_CLOCK_SY1XX */
