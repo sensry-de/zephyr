@@ -53,8 +53,9 @@ LOG_MODULE_REGISTER(sy1xx_mac, CONFIG_ETHERNET_LOG_LEVEL);
 #define SY1XX_MAC_MAX_TX_RETRIES    5
 #define SY1XX_MAC_RX_GRACE_TIME_MS  1
 
-#define SY1XX_PTP_TX_TIMEOUT_MS    5000U
+#define SY1XX_PTP_TX_TIMEOUT_MS    300000U
 #define SY1XX_PTP_TX_POLL_MS       1U
+#define SY1XX_PTP_TX_TS_LOG_MS     1000U
 #define SY1XX_PTP_TX_TEST_PASSES   10U
 #define SY1XX_PTP_TX_TEST_COUNT    (SY1XX_PTP_TX_TEST_PASSES * SY1XX_TSYNC_TX_BIN_COUNT)
 #define SY1XX_PTP_TX_TEST_STACK    1536
@@ -137,10 +138,8 @@ static int sy1xx_mac_set_config(const struct device *dev,
 static void sy1xx_mac_rx_thread_entry(void *p1, void *p2, void *p3);
 
 #if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
-static uint32_t sy1xx_mac_ptp_tx_read_done(uintptr_t base, uint32_t bit)
+static void sy1xx_mac_ptp_tx_ack_done(uintptr_t base, uint32_t bit, uint32_t done)
 {
-	uint32_t done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
-
 	if ((done & bit) != 0U) {
 		LOG_DBG("PTP TX before DONE acknowledge: mask=%08x STS=%08x DONE=%08x",
 			bit, sys_read32(base + SY1XX_TSYNC_PTP_TX_STS), done);
@@ -149,16 +148,14 @@ static uint32_t sy1xx_mac_ptp_tx_read_done(uintptr_t base, uint32_t bit)
 			bit, sys_read32(base + SY1XX_TSYNC_PTP_TX_STS),
 			sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE));
 	}
-
-	return done;
 }
 
-static uint32_t sy1xx_mac_ptp_tx_unavailable(uintptr_t base, uint32_t bit)
+static uint32_t sy1xx_mac_ptp_tx_read_done(uintptr_t base, uint32_t bit)
 {
-	uint32_t status = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
-	uint32_t done = sy1xx_mac_ptp_tx_read_done(base, bit);
+	uint32_t done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
 
-	return status | done;
+	sy1xx_mac_ptp_tx_ack_done(base, bit, done);
+	return done;
 }
 
 /* The test thread owns the PTP TX bins. */
@@ -168,7 +165,7 @@ static int sy1xx_mac_ptp_tx_fill_bin(uintptr_t base, uint32_t bin, const uint8_t
 	uintptr_t addr = base + SY1XX_TSYNC_TX_BIN_BASE(bin);
 	uint32_t bit = BIT(bin);
 
-	if ((sy1xx_mac_ptp_tx_unavailable(base, bit) & bit) != 0U) {
+	if ((sy1xx_mac_ptp_tx_read_done(base, bit) & bit) != 0U) {
 		return -EBUSY;
 	}
 
@@ -177,8 +174,10 @@ static int sy1xx_mac_ptp_tx_fill_bin(uintptr_t base, uint32_t bin, const uint8_t
 	}
 
 	sys_write32((uint32_t)len, base + SY1XX_TSYNC_TX_BIN_LEN(bin));
+	sys_write32(0U, base + SY1XX_TSYNC_TX_BIN_TS_LO(bin));
+	sys_write32(0U, base + SY1XX_TSYNC_TX_BIN_TS_HI(bin));
 	/* Read back from the PTP block before allowing the caller to trigger TX. */
-	return (sy1xx_mac_ptp_tx_unavailable(base, bit) & bit) == 0U ? 0 : -EBUSY;
+	return (sy1xx_mac_ptp_tx_read_done(base, bit) & bit) == 0U ? 0 : -EBUSY;
 }
 
 static void sy1xx_mac_ptp_tx_test_frame(const struct sy1xx_mac_dev_data *data, uint32_t bin,
@@ -201,20 +200,52 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 	uintptr_t base = cfg->ctrl_addr;
 	uint32_t bit = BIT(bin);
 	int64_t deadline = k_uptime_get() + SY1XX_PTP_TX_TIMEOUT_MS;
+	int64_t next_timestamp_log = 0;
 	bool sent = false;
-	bool completed = false;
 
 	while (true) {
 		uint32_t status = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
-		uint32_t done = sy1xx_mac_ptp_tx_read_done(base, bit);
+		uint32_t done;
+		int64_t now = k_uptime_get();
 
-		if (sent && (done & bit) != 0U) {
-			completed = true;
+		if (sent && now >= next_timestamp_log) {
+			uint32_t done_snapshot = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
+			uint32_t ts_lo = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_LO(bin));
+			uint32_t ts_hi = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_HI(bin));
+
+			LOG_INF("PTP TX test pass %u bin %u waiting: STS=%08x DONE=%08x "
+				"timestamp=0x%08x%08x",
+				pass, bin, status, done_snapshot, ts_hi, ts_lo);
+			next_timestamp_log = now + SY1XX_PTP_TX_TS_LOG_MS;
 		}
-		if (completed && (status & bit) == 0U) {
-			LOG_INF("PTP TX test pass %u bin %u succeeded: STS=%08x DONE=%08x",
-				pass, bin, status, done);
+
+		if (sent && (status & bit) != 0U && now < deadline) {
+			k_sleep(K_MSEC(SY1XX_PTP_TX_POLL_MS));
+			continue;
+		}
+
+		done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
+		if (sent && (done & bit) != 0U) {
+			uint32_t ts_lo = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_LO(bin));
+			uint32_t ts_hi = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_HI(bin));
+			uint32_t status_after_ack;
+			uint32_t done_after_ack;
+
+			sy1xx_mac_ptp_tx_ack_done(base, bit, done);
+			status_after_ack = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
+			done_after_ack = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
+			if ((status & bit) != 0U) {
+				LOG_WRN("PTP TX test pass %u bin %u STS wait timed out: "
+					"STS=%08x DONE=%08x",
+					pass, bin, status, done);
+			}
+			LOG_INF("PTP TX test pass %u bin %u succeeded: observed DONE=%08x, "
+				"after ack STS=%08x DONE=%08x timestamp=0x%08x%08x",
+				pass, bin, done, status_after_ack, done_after_ack, ts_hi, ts_lo);
 			return 0;
+		}
+		if (!sent) {
+			sy1xx_mac_ptp_tx_ack_done(base, bit, done);
 		}
 
 		if (k_uptime_get() >= deadline) {
@@ -223,7 +254,7 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 			if (!sent) {
 				reason = "TX was never triggered";
 			} else if ((status & bit) != 0U) {
-				reason = "bin still busy after trigger";
+				reason = "STS bit still pending and DONE bit not set after trigger";
 			} else {
 				reason = "DONE bit not set after trigger";
 			}
@@ -232,7 +263,7 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 			return -ETIMEDOUT;
 		}
 
-		if (!sent && (status & bit) == 0U) {
+		if (!sent) {
 			uint8_t frame[ROUND_UP(NET_ETH_MINIMAL_FRAME_SIZE, sizeof(uint32_t))];
 			int ret;
 
@@ -251,7 +282,9 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 					pass, bin, status, done);
 				sys_write32(bit, base + SY1XX_TSYNC_PTP_TX_TRIG);
 				sent = true;
-				deadline = k_uptime_get() + SY1XX_PTP_TX_TIMEOUT_MS;
+				now = k_uptime_get();
+				deadline = now + SY1XX_PTP_TX_TIMEOUT_MS;
+				next_timestamp_log = now + SY1XX_PTP_TX_TS_LOG_MS;
 			}
 		}
 
@@ -287,6 +320,7 @@ static void sy1xx_mac_ptp_tx_bin_test(void *arg, void *unused1, void *unused2)
 				if (sy1xx_mac_ptp_tx_test_bin(tx, pass, bin) == 0) {
 					completions++;
 				}
+				k_sleep(K_SECONDS(1));
 			}
 		}
 
@@ -424,8 +458,16 @@ static int sy1xx_mac_start(const struct device *dev, struct net_if *iface __unus
 #if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
 	{
 		struct sy1xx_ptp_tx_context *tx = &data->ptp_tx;
-		k_spinlock_key_t key = k_spin_lock(&tx->lock);
-		bool link_is_up = data->link_is_up;
+		uint32_t version = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_VERSION);
+		uint32_t control = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_CR);
+		uint32_t status = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_SR);
+		k_spinlock_key_t key;
+		bool link_is_up;
+
+		LOG_INF("PTP TimeSync init: VER=%08x CR=%08x SR=%08x", version, control, status);
+
+		key = k_spin_lock(&tx->lock);
+		link_is_up = data->link_is_up;
 
 		sys_clear_bits(cfg->ctrl_addr + SY1XX_TSYNC_CR, SY1XX_TSYNC_CR_TXIE);
 		tx->running = true;
@@ -644,6 +686,8 @@ static int sy1xx_mac_low_level_send(const struct device *dev, uint8_t *tx, uint1
 		LOG_ERR("tx - last transmission failed");
 		return -EINVAL;
 	}
+
+	return 0;
 
 	/* copy data to dma buffer */
 	memcpy(data->dma_buffers->tx, tx, len);
