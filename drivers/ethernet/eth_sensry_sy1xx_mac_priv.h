@@ -8,7 +8,11 @@
 
 #include <zephyr/sys/util.h>
 
-/* TimeSync registers relative to the TSN_CTRL base. */
+/* TSN and TimeSync registers relative to the TSN_CTRL base. */
+#define SY1XX_TSN_VERSION        0xF000U
+#define SY1XX_TSN_CR             0xF004U
+#define SY1XX_TSN_CR_TQ_TSYNC    0x7U
+#define SY1XX_TSYNC_VERSION      0x1000U
 #define SY1XX_TSYNC_CR           0x1004U
 #define SY1XX_TSYNC_SR           0x1008U
 #define SY1XX_TSYNC_PTP_TX_STS   0x1010U
