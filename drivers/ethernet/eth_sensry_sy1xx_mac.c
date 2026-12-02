@@ -207,6 +207,8 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 		if (sent && (status & bit) == 0U && (done & bit) != 0U) {
 			sys_write32(bit, base + SY1XX_TSYNC_PTP_TX_DONE);
 			k_spin_unlock(&tx->lock, key);
+			LOG_INF("PTP TX test pass %u bin %u succeeded: STS=%08x DONE=%08x",
+				pass, bin, status, done);
 			return 0;
 		}
 
