@@ -72,32 +72,16 @@ LOG_MODULE_REGISTER(sy1xx_mac, CONFIG_ETHERNET_LOG_LEVEL);
 #define SY1XX_ETH_STACK_SIZE      4096
 #define SY1XX_ETH_THREAD_PRIORITY K_PRIO_PREEMPT(0)
 
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-struct sy1xx_ptp_tx_bin {
-	struct net_pkt *pkt;
-	uint8_t frame[ROUND_UP(SY1XX_TSYNC_TX_DATA_SIZE, sizeof(uint32_t))];
-	union {
-		int64_t deadline;
-		uint64_t timestamp;
-	};
-};
-
+#if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
 struct sy1xx_ptp_tx_context {
 	struct k_spinlock lock;
-	struct k_work_delayable work;
-#if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
 	struct k_thread test_thread;
 	struct k_sem test_start;
 
 	K_KERNEL_STACK_MEMBER(test_stack, SY1XX_PTP_TX_TEST_STACK);
-#endif
 	const struct device *dev;
-	uint32_t allocated;
-	uint32_t completed;
-	uint32_t test_active_bin;
 	atomic_t test_passed;
 	bool running;
-	struct sy1xx_ptp_tx_bin bins[SY1XX_TSYNC_TX_BIN_COUNT];
 };
 #endif
 
@@ -150,7 +134,7 @@ struct sy1xx_mac_dev_data {
 
 	K_KERNEL_STACK_MEMBER(rx_data_thread_stack, SY1XX_ETH_STACK_SIZE);
 
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
+#if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
 	struct sy1xx_ptp_tx_context ptp_tx;
 #endif
 
@@ -159,9 +143,8 @@ struct sy1xx_mac_dev_data {
 
 static bool sy1xx_mac_traffic_allowed(struct sy1xx_mac_dev_data *data)
 {
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-	return !IS_ENABLED(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST) ||
-	       atomic_get(&data->ptp_tx.test_passed) != 0;
+#if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
+	return atomic_get(&data->ptp_tx.test_passed) != 0;
 #else
 	ARG_UNUSED(data);
 	return true;
@@ -199,171 +182,6 @@ static int sy1xx_mac_decode_timestamp(const struct device *dev, uint32_t seconds
 	timestamp->second = seconds;
 	timestamp->nanosecond = nanoseconds;
 	return sy1xx_ptp_clock_apply_offset(cfg->ptp_clock, timestamp);
-}
-
-/* Caller holds the TX lock. DONE also covers late or unowned completions. */
-static void sy1xx_mac_ptp_tx_capture(struct sy1xx_ptp_tx_context *tx, uintptr_t base)
-{
-	uint32_t done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE) & SY1XX_TSYNC_TX_BIN_MASK;
-
-	/* The bin test acknowledges its own completion. */
-	done &= ~tx->test_active_bin;
-
-	for (uint32_t bin = 0U; bin < SY1XX_TSYNC_TX_BIN_COUNT; bin++) {
-		struct sy1xx_ptp_tx_bin *slot = &tx->bins[bin];
-		uint32_t bit = BIT(bin);
-
-		if ((done & bit) == 0U) {
-			continue;
-		}
-
-		if (slot->pkt == NULL) {
-			tx->allocated &= ~bit;
-		} else if ((tx->completed & bit) == 0U) {
-			uint32_t lo = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_LO(bin));
-			uint32_t hi = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_HI(bin));
-
-			slot->timestamp = ((uint64_t)hi << 32U) | lo;
-			tx->completed |= bit;
-		}
-
-		/* Order the timestamp reads before acknowledging DONE. */
-		compiler_barrier();
-		sys_write32(bit, base + SY1XX_TSYNC_PTP_TX_DONE);
-	}
-}
-
-static void sy1xx_mac_dump_shaper(uintptr_t base)
-{
-	uint32_t hwcfg = sys_read32(base + 0x2004U);
-	uint32_t tqc = (hwcfg >> 16U) & 0xFFU;
-	uint32_t tqd = (hwcfg >> 8U) & 0xFFU;
-	uint32_t dw = hwcfg & 0xFFU;
-
-	LOG_INF("SHAPER: VER=%08x HWCFG=%08x", sys_read32(base + 0x2000U), hwcfg);
-	LOG_INF("SHAPER: TQC=%u TQD=%u DW=%u", tqc, tqd, dw);
-	LOG_INF("SHAPER: AVAIL=%02x EMPTY=%02x",
-		sys_read32(base + 0x200CU), sys_read32(base + 0x2010U));
-	LOG_INF("SHAPER: TAS=%08x GS=%08x",
-		sys_read32(base + 0x3000U), sys_read32(base + 0x3010U));
-	LOG_INF("TSN_CTRL: CTRL=%08x", sys_read32(base + SY1XX_TSN_CR));
-
-	for (uint32_t i = 0U; i < MIN(tqc, 8U); i++) {
-		LOG_INF("TQ%u: MXSDU=%u TXSEL=%08x IDSLP=%08x", i,
-			sys_read32(base + 0x2100U + i * 4U),
-			sys_read32(base + 0x2120U + i * 4U),
-			sys_read32(base + 0x2140U + i * 4U));
-	}
-}
-
-static void sy1xx_mac_ptp_tx_work(struct k_work *work)
-{
-	struct sy1xx_ptp_tx_context *tx =
-		CONTAINER_OF(k_work_delayable_from_work(work), struct sy1xx_ptp_tx_context, work);
-	const struct sy1xx_mac_dev_config *cfg = tx->dev->config;
-	int64_t now = k_uptime_get();
-	k_spinlock_key_t key = k_spin_lock(&tx->lock);
-
-	if (tx->running) {
-		sy1xx_mac_ptp_tx_capture(tx, cfg->ctrl_addr);
-	}
-	k_spin_unlock(&tx->lock, key);
-
-	for (uint32_t bin = 0U; bin < SY1XX_TSYNC_TX_BIN_COUNT; bin++) {
-		struct sy1xx_ptp_tx_bin *slot = &tx->bins[bin];
-		struct net_ptp_time timestamp;
-		struct net_pkt *pkt;
-		uint64_t raw;
-		uint32_t bit = BIT(bin);
-		bool complete;
-
-		key = k_spin_lock(&tx->lock);
-		pkt = slot->pkt;
-		if (pkt == NULL) {
-			k_spin_unlock(&tx->lock, key);
-			continue;
-		}
-		complete = (tx->completed & bit) != 0U;
-		if (!complete && slot->deadline > now) {
-			k_spin_unlock(&tx->lock, key);
-			continue;
-		}
-
-		slot->pkt = NULL;
-		if (!complete) {
-			uint32_t status = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_PTP_TX_STS);
-			uint32_t done = sys_read32(cfg->ctrl_addr + SY1XX_TSYNC_PTP_TX_DONE);
-			uint32_t allocated = tx->allocated;
-			uint32_t completed = tx->completed;
-
-			k_spin_unlock(&tx->lock, key);
-			LOG_ERR("PTP TX bin %u timed out: "
-				"STS=%08x DONE=%08x ALLOC=%08x COMPLETED=%08x",
-				bin, status, done, allocated, completed);
-			sy1xx_mac_dump_shaper(cfg->ctrl_addr);
-			net_pkt_unref(pkt);
-			continue;
-		}
-
-		raw = slot->timestamp;
-		tx->completed &= ~bit;
-		tx->allocated &= ~bit;
-		k_spin_unlock(&tx->lock, key);
-
-		if (sy1xx_mac_decode_timestamp(tx->dev, (uint32_t)(raw >> 32U),
-					       (uint32_t)raw, &timestamp) == 0) {
-			net_pkt_set_timestamp(pkt, &timestamp);
-			net_if_add_tx_timestamp(pkt);
-		} else {
-			LOG_ERR("Invalid PTP TX timestamp in bin %u", bin);
-		}
-
-		net_pkt_unref(pkt);
-	}
-
-	key = k_spin_lock(&tx->lock);
-	if (tx->running) {
-		if (tx->completed != 0U) {
-			(void)k_work_reschedule(&tx->work, K_NO_WAIT);
-		} else if (tx->allocated != 0U) {
-			(void)k_work_reschedule(&tx->work, K_MSEC(SY1XX_PTP_TX_POLL_MS));
-		}
-	}
-	k_spin_unlock(&tx->lock, key);
-}
-
-static void sy1xx_mac_ptp_tx_flush(const struct device *dev, bool stop)
-{
-	struct sy1xx_mac_dev_data *data = dev->data;
-	struct sy1xx_ptp_tx_context *tx = &data->ptp_tx;
-	struct net_pkt *packets[SY1XX_TSYNC_TX_BIN_COUNT];
-	k_spinlock_key_t key;
-
-	key = k_spin_lock(&tx->lock);
-	if (stop) {
-		tx->running = false;
-	}
-
-	for (uint32_t bin = 0U; bin < SY1XX_TSYNC_TX_BIN_COUNT; bin++) {
-		packets[bin] = tx->bins[bin].pkt;
-		tx->bins[bin].pkt = NULL;
-	}
-	tx->allocated &= ~tx->completed;
-	tx->completed = 0U;
-	atomic_clear(&tx->test_passed);
-	k_spin_unlock(&tx->lock, key);
-
-	if (stop) {
-		struct k_work_sync sync;
-
-		(void)k_work_cancel_delayable_sync(&tx->work, &sync);
-	}
-
-	for (uint32_t bin = 0U; bin < SY1XX_TSYNC_TX_BIN_COUNT; bin++) {
-		if (packets[bin] != NULL) {
-			net_pkt_unref(packets[bin]);
-		}
-	}
 }
 
 /* Read from the current cursor and leave it at the UDP header on success. */
@@ -495,6 +313,7 @@ static bool sy1xx_mac_ptp_general(struct net_pkt *pkt)
 	return general;
 }
 
+#if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
 static uint32_t sy1xx_mac_ptp_tx_unavailable(uintptr_t base)
 {
 	uint32_t status = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
@@ -523,82 +342,6 @@ static int sy1xx_mac_ptp_tx_fill_bin(uintptr_t base, uint32_t bin, const uint8_t
 	return (sy1xx_mac_ptp_tx_unavailable(base) & bit) == 0U ? 0 : -EBUSY;
 }
 
-/* Caller holds the TX lock. */
-static void sy1xx_mac_ptp_tx_trigger(struct sy1xx_ptp_tx_context *tx, uintptr_t base, uint32_t bin)
-{
-	tx->allocated |= BIT(bin);
-	tx->bins[bin].deadline = k_uptime_get() + SY1XX_PTP_TX_TIMEOUT_MS;
-	sys_write32(BIT(bin), base + SY1XX_TSYNC_PTP_TX_TRIG);
-	(void)k_work_schedule(&tx->work, K_MSEC(SY1XX_PTP_TX_POLL_MS));
-}
-
-static int sy1xx_mac_ptp_send(const struct device *dev, struct net_pkt *pkt)
-{
-	const struct sy1xx_mac_dev_config *cfg = dev->config;
-	struct sy1xx_mac_dev_data *data = dev->data;
-	struct sy1xx_ptp_tx_context *tx = &data->ptp_tx;
-	struct sy1xx_ptp_tx_bin *slot;
-	size_t len = net_pkt_get_len(pkt);
-	uintptr_t base = cfg->ctrl_addr;
-	uint32_t unavailable;
-	uint32_t bin;
-	int ret;
-	k_spinlock_key_t key;
-
-	if (len == 0U) {
-		return -EINVAL;
-	}
-	if (len > SY1XX_TSYNC_TX_DATA_SIZE) {
-		return -EMSGSIZE;
-	}
-	if (!device_is_ready(cfg->ptp_clock)) {
-		return -ENOTSUP;
-	}
-
-	key = k_spin_lock(&tx->lock);
-	if (!tx->running || !data->link_is_up) {
-		k_spin_unlock(&tx->lock, key);
-		return -ENETDOWN;
-	}
-	if (!sy1xx_mac_traffic_allowed(data)) {
-		k_spin_unlock(&tx->lock, key);
-		return -EAGAIN;
-	}
-	sy1xx_mac_ptp_tx_capture(tx, base);
-	if (tx->completed != 0U) {
-		(void)k_work_reschedule(&tx->work, K_NO_WAIT);
-	}
-
-	unavailable = tx->allocated | sy1xx_mac_ptp_tx_unavailable(base);
-	bin = find_lsb_set(~unavailable & SY1XX_TSYNC_TX_BIN_MASK);
-	if (bin == 0U) {
-		k_spin_unlock(&tx->lock, key);
-		return -EBUSY;
-	}
-	bin--;
-
-	slot = &tx->bins[bin];
-	if (net_buf_linearize(slot->frame, sizeof(slot->frame), pkt->buffer, 0U, len) != len) {
-		k_spin_unlock(&tx->lock, key);
-		return -EIO;
-	}
-	/* Zero-pad the last MMIO word while retaining the original frame length. */
-	memset(&slot->frame[len], 0, ROUND_UP(len, sizeof(uint32_t)) - len);
-
-	ret = sy1xx_mac_ptp_tx_fill_bin(base, bin, slot->frame, len);
-	if (ret != 0) {
-		k_spin_unlock(&tx->lock, key);
-		return ret;
-	}
-
-	slot->pkt = net_pkt_ref(pkt);
-	sy1xx_mac_ptp_tx_trigger(tx, base, bin);
-	k_spin_unlock(&tx->lock, key);
-
-	return 0;
-}
-
-#if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
 static void sy1xx_mac_ptp_tx_test_frame(const struct sy1xx_mac_dev_data *data, uint32_t bin,
 				       uint8_t *frame)
 {
@@ -630,21 +373,19 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 		done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
 		if (sent && (status & bit) == 0U && (done & bit) != 0U) {
 			sys_write32(bit, base + SY1XX_TSYNC_PTP_TX_DONE);
-			tx->test_active_bin = 0U;
 			k_spin_unlock(&tx->lock, key);
 			return 0;
 		}
 
 		if (k_uptime_get() >= deadline) {
-			tx->test_active_bin = 0U;
 			k_spin_unlock(&tx->lock, key);
 			LOG_ERR("PTP TX test pass %u bin %u timed out: STS=%08x DONE=%08x",
 				pass, bin, status, done);
 			return -ETIMEDOUT;
 		}
 
-		if (!sent && ((status | tx->allocated) & bit) == 0U) {
-			uint8_t *frame = tx->bins[bin].frame;
+		if (!sent && (status & bit) == 0U) {
+			uint8_t frame[ROUND_UP(NET_ETH_MINIMAL_FRAME_SIZE, sizeof(uint32_t))];
 			int ret;
 
 			/* Clear any late completion before starting a new transmission. */
@@ -655,7 +396,6 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 			ret = sy1xx_mac_ptp_tx_fill_bin(base, bin, frame,
 						      NET_ETH_MINIMAL_FRAME_SIZE);
 			if (ret == 0) {
-				tx->test_active_bin = bit;
 				sys_write32(bit, base + SY1XX_TSYNC_PTP_TX_TRIG);
 				sent = true;
 				deadline = k_uptime_get() + SY1XX_PTP_TX_TIMEOUT_MS;
@@ -713,6 +453,14 @@ static void sy1xx_mac_ptp_tx_bin_test(void *arg, void *unused1, void *unused2)
 		}
 	}
 }
+static void sy1xx_mac_ptp_tx_test_stop(struct sy1xx_ptp_tx_context *tx)
+{
+	k_spinlock_key_t key = k_spin_lock(&tx->lock);
+
+	tx->running = false;
+	atomic_clear(&tx->test_passed);
+	k_spin_unlock(&tx->lock, key);
+}
 #endif /* CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST */
 #endif /* CONFIG_PTP_CLOCK_SY1XX */
 
@@ -733,10 +481,8 @@ static int sy1xx_mac_initialize(const struct device *dev)
 		return ret;
 	}
 
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-	data->ptp_tx.dev = dev;
-	k_work_init_delayable(&data->ptp_tx.work, sy1xx_mac_ptp_tx_work);
 #if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
+	data->ptp_tx.dev = dev;
 	ret = k_sem_init(&data->ptp_tx.test_start, 0U, 1U);
 	if (ret != 0) {
 		return ret;
@@ -745,7 +491,6 @@ static int sy1xx_mac_initialize(const struct device *dev)
 	k_thread_create(&data->ptp_tx.test_thread, data->ptp_tx.test_stack,
 			K_KERNEL_STACK_SIZEOF(data->ptp_tx.test_stack), sy1xx_mac_ptp_tx_bin_test,
 			&data->ptp_tx, NULL, NULL, SY1XX_ETH_THREAD_PRIORITY, 0, K_NO_WAIT);
-#endif
 #endif
 
 	/* create the receiver thread */
@@ -801,8 +546,8 @@ static int sy1xx_mac_start(const struct device *dev, struct net_if *iface __unus
 	extern void sy1xx_udma_disable_clock(sy1xx_udma_module_t module, uint32_t instance);
 	uint32_t mac_ctrl;
 
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-	sy1xx_mac_ptp_tx_flush(dev, true);
+#if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
+	sy1xx_mac_ptp_tx_test_stop(&data->ptp_tx);
 #endif
 
 	/* UDMA clock reset and enable */
@@ -827,16 +572,10 @@ static int sy1xx_mac_start(const struct device *dev, struct net_if *iface __unus
 
 #if defined(CONFIG_PTP_CLOCK_SY1XX)
 	{
-		struct sy1xx_ptp_tx_context *tx = &data->ptp_tx;
-		k_spinlock_key_t key = k_spin_lock(&tx->lock);
 		uintptr_t base = cfg->ctrl_addr;
 		uint32_t tsn_ctrl;
 
-		sys_write32(SY1XX_TSYNC_TX_BIN_MASK, base + SY1XX_TSYNC_PTP_TX_DONE);
-		tx->allocated = 0U;
-		tx->running = true;
 		sys_clear_bits(base + SY1XX_TSYNC_CR, SY1XX_TSYNC_CR_TXIE);
-		k_spin_unlock(&tx->lock, key);
 
 		tsn_ctrl = sys_read32(base + SY1XX_TSN_CR);
 		LOG_INF("TSN VERSION:      %08x", sys_read32(base + SY1XX_TSN_VERSION));
@@ -844,11 +583,20 @@ static int sy1xx_mac_start(const struct device *dev, struct net_if *iface __unus
 		LOG_INF("TimeSync VERSION: %08x", sys_read32(base + SY1XX_TSYNC_VERSION));
 		LOG_INF("TimeSync CTRL:    %08x", sys_read32(base + SY1XX_TSYNC_CR));
 		LOG_INF("TQ_TSYNC: %u", tsn_ctrl & SY1XX_TSN_CR_TQ_TSYNC);
+	}
+#endif
+
 #if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
-		if (data->link_is_up) {
+	{
+		struct sy1xx_ptp_tx_context *tx = &data->ptp_tx;
+		k_spinlock_key_t key = k_spin_lock(&tx->lock);
+		bool link_is_up = data->link_is_up;
+
+		tx->running = true;
+		k_spin_unlock(&tx->lock, key);
+		if (link_is_up) {
 			k_sem_give(&tx->test_start);
 		}
-#endif
 	}
 #endif
 
@@ -861,8 +609,8 @@ static int sy1xx_mac_stop(const struct device *dev, struct net_if *iface __unuse
 {
 	struct sy1xx_mac_dev_data *data = (struct sy1xx_mac_dev_data *)dev->data;
 
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-	sy1xx_mac_ptp_tx_flush(dev, true);
+#if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
+	sy1xx_mac_ptp_tx_test_stop(&data->ptp_tx);
 #endif
 	k_thread_suspend(&data->rx_data_thread);
 	return 0;
@@ -919,7 +667,7 @@ static void phy_link_state_changed(const struct device *pdev, struct phy_link_st
 	}
 
 	if (is_up != data->link_is_up) {
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
+#if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
 		k_spinlock_key_t key = k_spin_lock(&data->ptp_tx.lock);
 
 		data->link_is_up = is_up;
@@ -948,10 +696,6 @@ static void phy_link_state_changed(const struct device *pdev, struct phy_link_st
 			en = sys_read32(cfg->ctrl_addr + SY1XX_MAC_CTRL_REG);
 			en &= ~(BIT(SY1XX_MAC_CTRL_TX_EN_OFFS) | BIT(SY1XX_MAC_CTRL_RX_EN_OFFS));
 			sys_write32(en, cfg->ctrl_addr + SY1XX_MAC_CTRL_REG);
-
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-			sy1xx_mac_ptp_tx_flush(dev, false);
-#endif
 
 			/* Announce link down status */
 			net_eth_carrier_off(data->iface);
@@ -1166,7 +910,7 @@ static int sy1xx_mac_send(const struct device *dev, struct net_pkt *pkt)
 
 #if defined(CONFIG_PTP_CLOCK_SY1XX)
 	if (net_pkt_is_tx_timestamping(pkt) && !sy1xx_mac_ptp_general(pkt)) {
-		return sy1xx_mac_ptp_send(dev, pkt);
+		return -ENOTSUP;
 	}
 #else
 	if (net_pkt_is_tx_timestamping(pkt)) {
