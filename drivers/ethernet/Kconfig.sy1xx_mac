@@ -16,5 +16,4 @@ config ETH_SY1XX_PTP_TX_BIN_TEST
 	default y
 	help
 	  Send an experimental Ethernet frame from each available PTP TX bin
-	  on link-up and log transmit completions and timeouts. Drop normal
-	  Ethernet traffic until the test passes.
+	  on link-up and log transmit completions and timeouts.
