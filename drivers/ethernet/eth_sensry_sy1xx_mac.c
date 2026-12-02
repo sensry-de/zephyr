@@ -64,6 +64,8 @@ LOG_MODULE_REGISTER(sy1xx_mac, CONFIG_ETHERNET_LOG_LEVEL);
 
 #define SY1XX_PTP_TX_TIMEOUT_MS    1000U
 #define SY1XX_PTP_TX_POLL_MS       1U
+#define SY1XX_PTP_TX_TEST_PASSES   10U
+#define SY1XX_PTP_TX_TEST_ATTEMPTS (SY1XX_PTP_TX_TEST_PASSES * SY1XX_TSYNC_TX_BIN_COUNT)
 
 #define SY1XX_ETH_STACK_SIZE      4096
 #define SY1XX_ETH_THREAD_PRIORITY K_PRIO_PREEMPT(0)
@@ -85,7 +87,11 @@ struct sy1xx_ptp_tx_context {
 	const struct device *dev;
 	uint32_t allocated;
 	uint32_t completed;
-	uint32_t test_next_bin;
+	uint32_t test_next_attempt;
+	uint32_t test_completions;
+	uint32_t test_status;
+	uint32_t test_done;
+	uint32_t test_bin_len;
 	bool running;
 	bool test_waiting;
 	struct sy1xx_ptp_tx_bin bins[SY1XX_TSYNC_TX_BIN_COUNT];
@@ -199,6 +205,11 @@ static void sy1xx_mac_ptp_tx_capture(struct sy1xx_ptp_tx_context *tx, uintptr_t 
 			uint32_t hi = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_HI(bin));
 
 			slot->timestamp = ((uint64_t)hi << 32U) | lo;
+			if (slot->diagnostic) {
+				tx->test_status = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
+				tx->test_done = done;
+				tx->test_bin_len = sys_read32(base + SY1XX_TSYNC_TX_BIN_LEN(bin));
+			}
 			tx->completed |= bit;
 		} else if (slot->pkt == NULL) {
 			tx->allocated &= ~bit;
@@ -252,6 +263,9 @@ static void sy1xx_mac_ptp_tx_work(struct k_work *work)
 		struct net_pkt *pkt;
 		uint64_t raw;
 		uint32_t bit = BIT(bin);
+		uint32_t test_status;
+		uint32_t test_done;
+		uint32_t test_bin_len;
 		bool complete;
 		bool diagnostic;
 
@@ -288,13 +302,21 @@ static void sy1xx_mac_ptp_tx_work(struct k_work *work)
 		}
 
 		raw = slot->timestamp;
+		if (diagnostic) {
+			tx->test_completions++;
+		}
+		test_status = tx->test_status;
+		test_done = tx->test_done;
+		test_bin_len = tx->test_bin_len;
 		tx->completed &= ~bit;
 		tx->allocated &= ~bit;
 		k_spin_unlock(&tx->lock, key);
 
 		if (diagnostic) {
-			LOG_INF("PTP TX test bin %u completed: raw timestamp %08x:%08x",
-				bin, (uint32_t)(raw >> 32U), (uint32_t)raw);
+			LOG_INF("PTP TX test bin %u completed: LEN=%08x STS=%08x DONE=%08x "
+				"TS_HI=%08x TS_LO=%08x",
+				bin, test_bin_len, test_status, test_done, (uint32_t)(raw >> 32U),
+				(uint32_t)raw);
 		} else if (sy1xx_mac_decode_timestamp(tx->dev, (uint32_t)(raw >> 32U),
 					       (uint32_t)raw, &timestamp) == 0) {
 			net_pkt_set_timestamp(pkt, &timestamp);
@@ -338,7 +360,8 @@ static void sy1xx_mac_ptp_tx_flush(const struct device *dev, bool stop)
 	}
 	tx->allocated &= ~tx->completed;
 	tx->completed = 0U;
-	tx->test_next_bin = 0U;
+	tx->test_next_attempt = 0U;
+	tx->test_completions = 0U;
 	tx->test_waiting = false;
 	k_spin_unlock(&tx->lock, key);
 
@@ -514,7 +537,14 @@ static int sy1xx_mac_ptp_send(const struct device *dev, struct net_pkt *pkt, uin
 		k_spin_unlock(&tx->lock, key);
 		return -ENETDOWN;
 	}
-	if (diagnostic && tx->test_next_bin != find_lsb_set(bin_mask)) {
+	if (IS_ENABLED(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST) && !diagnostic &&
+	    tx->test_completions != SY1XX_PTP_TX_TEST_ATTEMPTS) {
+		k_spin_unlock(&tx->lock, key);
+		return -EAGAIN;
+	}
+	if (diagnostic && (tx->test_next_attempt == 0U ||
+			   (tx->test_next_attempt - 1U) % SY1XX_TSYNC_TX_BIN_COUNT + 1U !=
+				   find_lsb_set(bin_mask))) {
 		k_spin_unlock(&tx->lock, key);
 		return -ECANCELED;
 	}
@@ -583,25 +613,36 @@ static void sy1xx_mac_ptp_tx_bin_test(struct k_work *work)
 
 	for (;;) {
 		k_spinlock_key_t key = k_spin_lock(&tx->lock);
+		uint32_t attempt;
+		uint32_t completions;
 		uint32_t bin;
 		size_t len;
 		struct net_pkt *pkt;
 		int ret;
 
 		if (!tx->running || !data->link_is_up || tx->test_waiting ||
-		    tx->test_next_bin > SY1XX_TSYNC_TX_BIN_COUNT) {
+		    tx->test_next_attempt > SY1XX_PTP_TX_TEST_ATTEMPTS) {
 			k_spin_unlock(&tx->lock, key);
 			return;
 		}
-		bin = tx->test_next_bin++;
+		attempt = tx->test_next_attempt++;
+		completions = tx->test_completions;
 		k_spin_unlock(&tx->lock, key);
 
-		if (bin == SY1XX_TSYNC_TX_BIN_COUNT) {
-			LOG_INF("PTP TX bin test finished on %s", tx->dev->name);
+		if (attempt == SY1XX_PTP_TX_TEST_ATTEMPTS) {
+			if (completions == SY1XX_PTP_TX_TEST_ATTEMPTS) {
+				LOG_INF("PTP TX bin test passed on %s: %u completions",
+					tx->dev->name, completions);
+			} else {
+				LOG_ERR("PTP TX bin test failed on %s: %u/%u completions",
+					tx->dev->name, completions, SY1XX_PTP_TX_TEST_ATTEMPTS);
+			}
 			return;
 		}
+		bin = attempt % SY1XX_TSYNC_TX_BIN_COUNT;
 		if (bin == 0U) {
-			LOG_INF("PTP TX bin test starting on %s", tx->dev->name);
+			LOG_INF("PTP TX bin test starting on %s: pass %u/%u", tx->dev->name,
+				attempt / SY1XX_TSYNC_TX_BIN_COUNT + 1U, SY1XX_PTP_TX_TEST_PASSES);
 		}
 
 		len = NET_ETH_MINIMAL_FRAME_SIZE + 13U * bin;
