@@ -19,9 +19,6 @@ LOG_MODULE_REGISTER(sy1xx_mac, CONFIG_ETHERNET_LOG_LEVEL);
 #include <udma.h>
 #include "eth.h"
 #include "eth_sensry_sy1xx_mac_priv.h"
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-#include "../ptp_clock/ptp_clock_sy1xx.h"
-#endif
 
 /* MAC register offsets */
 #define SY1XX_MAC_VERSION_REG      0x0000
@@ -51,17 +48,10 @@ LOG_MODULE_REGISTER(sy1xx_mac, CONFIG_ETHERNET_LOG_LEVEL);
 #define SY1XX_MAC_CTRL_CLK_DIV_MASK (0x3)
 
 #define SY1XX_MAC_MAX_PACKET_LEN    1600
-#define SY1XX_MAC_RX_TIMESTAMP_SIZE 8
-#define SY1XX_MAC_RX_STATUS_SIZE    1
-#define SY1XX_MAC_RX_METADATA_SIZE  (SY1XX_MAC_RX_TIMESTAMP_SIZE + SY1XX_MAC_RX_STATUS_SIZE)
+/* The DMA trailer contains eight timestamp bytes and one status byte. */
+#define SY1XX_MAC_RX_METADATA_SIZE 9U
 #define SY1XX_MAC_MAX_TX_RETRIES    5
 #define SY1XX_MAC_RX_GRACE_TIME_MS  1
-
-#define SY1XX_PTP_GENERAL_PORT     320U
-#define SY1XX_PTP_HEADER_SIZE      34U
-#define SY1XX_PTP_MSG_GENERAL      BIT(3)
-#define SY1XX_PTP_VERSION_MASK     GENMASK(3, 0)
-#define SY1XX_PTP_VERSION          2U
 
 #define SY1XX_PTP_TX_TIMEOUT_MS    5000U
 #define SY1XX_PTP_TX_POLL_MS       1U
@@ -92,9 +82,6 @@ struct sy1xx_mac_dev_config {
 	uint32_t base_addr;
 	/* optional - enable promiscuous mode */
 	bool promiscuous_mode;
-#if defined(CONFIG_PTP_CLOCK)
-	const struct device *ptp_clock;
-#endif
 
 	struct net_eth_mac_config mcfg;
 
@@ -158,160 +145,6 @@ static int sy1xx_mac_set_config(const struct device *dev,
 				enum ethernet_config_type type,
 				const struct ethernet_config *config);
 static void sy1xx_mac_rx_thread_entry(void *p1, void *p2, void *p3);
-
-#if defined(CONFIG_PTP_CLOCK)
-static const struct device *sy1xx_mac_get_ptp_clock(const struct device *dev,
-							   struct net_if *iface __unused)
-{
-	const struct sy1xx_mac_dev_config *cfg = dev->config;
-
-	return cfg->ptp_clock;
-}
-#endif
-
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-static int sy1xx_mac_decode_timestamp(const struct device *dev, uint32_t seconds,
-				      uint32_t nanoseconds, struct net_ptp_time *timestamp)
-{
-	const struct sy1xx_mac_dev_config *cfg = dev->config;
-
-	if (!device_is_ready(cfg->ptp_clock)) {
-		return -ENODEV;
-	}
-
-	timestamp->second = seconds;
-	timestamp->nanosecond = nanoseconds;
-	return sy1xx_ptp_clock_apply_offset(cfg->ptp_clock, timestamp);
-}
-
-/* Read from the current cursor and leave it at the UDP header on success. */
-static bool sy1xx_mac_ipv4_udp(struct net_pkt *pkt)
-{
-	struct net_ipv4_hdr hdr;
-	uint16_t frag;
-	size_t header_len;
-
-	if (net_pkt_read(pkt, &hdr, sizeof(hdr)) != 0 || hdr.proto != NET_IPPROTO_UDP) {
-		return false;
-	}
-
-	frag = sys_get_be16(hdr.offset) & (NET_IPV4_MORE_FRAG_MASK | NET_IPV4_FRAGH_OFFSET_MASK);
-	header_len = (hdr.vhl & 0x0fU) * sizeof(uint32_t);
-	return frag == 0U && header_len >= sizeof(hdr) &&
-	       net_pkt_skip(pkt, header_len - sizeof(hdr)) == 0;
-}
-
-static bool sy1xx_mac_ipv6_udp(struct net_pkt *pkt)
-{
-	struct net_ipv6_hdr hdr;
-	uint8_t next_header;
-
-	if (net_pkt_read(pkt, &hdr, sizeof(hdr)) != 0) {
-		return false;
-	}
-
-	next_header = hdr.nexthdr;
-	while (next_header == NET_IPV6_NEXTHDR_HBHO || next_header == NET_IPV6_NEXTHDR_ROUTING ||
-	       next_header == NET_IPV6_NEXTHDR_DESTO) {
-		uint8_t ext[2];
-		size_t len;
-
-		if (net_pkt_read(pkt, ext, sizeof(ext)) != 0) {
-			return false;
-		}
-
-		len = ((size_t)ext[1] + 1U) * 8U;
-		if (net_pkt_skip(pkt, len - sizeof(ext)) != 0) {
-			return false;
-		}
-
-		next_header = ext[0];
-	}
-
-	return next_header == NET_IPPROTO_UDP;
-}
-
-static bool sy1xx_mac_ptp_general_header(struct net_pkt *pkt, size_t payload_len)
-{
-	uint8_t hdr[4];
-	uint16_t message_len;
-
-	if (net_pkt_read(pkt, hdr, sizeof(hdr)) != 0) {
-		return false;
-	}
-
-	message_len = sys_get_be16(&hdr[2]);
-	return (hdr[0] & SY1XX_PTP_MSG_GENERAL) != 0U &&
-	       (hdr[1] & SY1XX_PTP_VERSION_MASK) == SY1XX_PTP_VERSION &&
-	       message_len >= SY1XX_PTP_HEADER_SIZE && message_len <= payload_len;
-}
-
-static bool sy1xx_mac_ptp_general_at_cursor(struct net_pkt *pkt)
-{
-	struct net_eth_hdr eth;
-	struct net_udp_hdr udp;
-	uint16_t type;
-	uint16_t udp_len;
-
-	if (net_pkt_read(pkt, &eth, sizeof(eth)) != 0) {
-		return false;
-	}
-
-	type = net_ntohs(eth.type);
-	if (type == NET_ETH_PTYPE_VLAN) {
-		uint8_t vlan[4];
-
-		if (net_pkt_read(pkt, vlan, sizeof(vlan)) != 0) {
-			return false;
-		}
-		type = sys_get_be16(&vlan[2]);
-	}
-
-	switch (type) {
-	case NET_ETH_PTYPE_PTP:
-		return sy1xx_mac_ptp_general_header(pkt, net_pkt_remaining_data(pkt));
-	case NET_ETH_PTYPE_IP:
-		if (!sy1xx_mac_ipv4_udp(pkt)) {
-			return false;
-		}
-		break;
-	case NET_ETH_PTYPE_IPV6:
-		if (!sy1xx_mac_ipv6_udp(pkt)) {
-			return false;
-		}
-		break;
-	default:
-		return false;
-	}
-
-	if (net_pkt_read(pkt, &udp, sizeof(udp)) != 0 ||
-	    net_ntohs(udp.dst_port) != SY1XX_PTP_GENERAL_PORT) {
-		return false;
-	}
-
-	udp_len = net_ntohs(udp.len);
-	return udp_len >= sizeof(udp) + SY1XX_PTP_HEADER_SIZE &&
-	       udp_len - sizeof(udp) <= net_pkt_remaining_data(pkt) &&
-	       sy1xx_mac_ptp_general_header(pkt, udp_len - sizeof(udp));
-}
-
-static bool sy1xx_mac_ptp_general(struct net_pkt *pkt)
-{
-	struct net_pkt_cursor cursor;
-	bool overwrite = net_pkt_is_being_overwritten(pkt);
-	bool general;
-
-	/* The PTP stack can request timestamps for general messages on its sockets. */
-	net_pkt_cursor_backup(pkt, &cursor);
-	net_pkt_cursor_init(pkt);
-	/* Make net_pkt_skip() traverse only the existing frame bytes. */
-	net_pkt_set_overwrite(pkt, true);
-	general = sy1xx_mac_ptp_general_at_cursor(pkt);
-	net_pkt_set_overwrite(pkt, overwrite);
-	net_pkt_cursor_restore(pkt, &cursor);
-
-	return general;
-}
 
 #if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
 static uint32_t sy1xx_mac_ptp_tx_unavailable(uintptr_t base)
@@ -462,7 +295,6 @@ static void sy1xx_mac_ptp_tx_test_stop(struct sy1xx_ptp_tx_context *tx)
 	k_spin_unlock(&tx->lock, key);
 }
 #endif /* CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST */
-#endif /* CONFIG_PTP_CLOCK_SY1XX */
 
 static int sy1xx_mac_initialize(const struct device *dev)
 {
@@ -570,28 +402,13 @@ static int sy1xx_mac_start(const struct device *dev, struct net_if *iface __unus
 
 	sy1xx_mac_set_promiscuous_mode(dev, cfg->promiscuous_mode);
 
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-	{
-		uintptr_t base = cfg->ctrl_addr;
-		uint32_t tsn_ctrl;
-
-		sys_clear_bits(base + SY1XX_TSYNC_CR, SY1XX_TSYNC_CR_TXIE);
-
-		tsn_ctrl = sys_read32(base + SY1XX_TSN_CR);
-		LOG_INF("TSN VERSION:      %08x", sys_read32(base + SY1XX_TSN_VERSION));
-		LOG_INF("TSN CTRL:         %08x", tsn_ctrl);
-		LOG_INF("TimeSync VERSION: %08x", sys_read32(base + SY1XX_TSYNC_VERSION));
-		LOG_INF("TimeSync CTRL:    %08x", sys_read32(base + SY1XX_TSYNC_CR));
-		LOG_INF("TQ_TSYNC: %u", tsn_ctrl & SY1XX_TSN_CR_TQ_TSYNC);
-	}
-#endif
-
 #if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
 	{
 		struct sy1xx_ptp_tx_context *tx = &data->ptp_tx;
 		k_spinlock_key_t key = k_spin_lock(&tx->lock);
 		bool link_is_up = data->link_is_up;
 
+		sys_clear_bits(cfg->ctrl_addr + SY1XX_TSYNC_CR, SY1XX_TSYNC_CR_TXIE);
 		tx->running = true;
 		k_spin_unlock(&tx->lock, key);
 		if (link_is_up) {
@@ -840,8 +657,7 @@ static const char *sy1xx_mac_rx_status_description(uint8_t status)
 	}
 }
 
-static int sy1xx_mac_low_level_receive(const struct device *dev, uint8_t *rx, uint16_t *len,
-				      struct net_ptp_time *timestamp, bool *timestamp_valid)
+static int sy1xx_mac_low_level_receive(const struct device *dev, uint8_t *rx, uint16_t *len)
 {
 	struct sy1xx_mac_dev_config *cfg = (struct sy1xx_mac_dev_config *)dev->config;
 	struct sy1xx_mac_dev_data *const data = dev->data;
@@ -849,7 +665,6 @@ static int sy1xx_mac_low_level_receive(const struct device *dev, uint8_t *rx, ui
 	uint32_t bytes_transferred;
 
 	*len = 0;
-	*timestamp_valid = false;
 
 	/* rx udma still busy */
 	if (0 == sy1xx_mac_udma_is_finished_rx(cfg->base_addr)) {
@@ -872,20 +687,7 @@ static int sy1xx_mac_low_level_receive(const struct device *dev, uint8_t *rx, ui
 		LOG_DBG("RX status 0x%02x: %s", status, sy1xx_mac_rx_status_description(status));
 		ret = -EBADMSG;
 	} else {
-		uint32_t seconds;
-		uint32_t nanoseconds;
-
 		*len = bytes_transferred - SY1XX_MAC_RX_METADATA_SIZE;
-		nanoseconds = sys_get_le32(&data->dma_buffers->rx[*len]);
-		seconds = sys_get_le32(&data->dma_buffers->rx[*len + sizeof(uint32_t)]);
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-		*timestamp_valid = sy1xx_mac_decode_timestamp(dev, seconds, nanoseconds,
-							      timestamp) == 0;
-#else
-		timestamp->nanosecond = nanoseconds;
-		timestamp->second = seconds;
-		*timestamp_valid = nanoseconds < NSEC_PER_SEC;
-#endif
 		memcpy(rx, data->dma_buffers->rx, *len);
 		ret = 0;
 	}
@@ -907,16 +709,6 @@ static int sy1xx_mac_send(const struct device *dev, struct net_pkt *pkt)
 	if (!sy1xx_mac_traffic_allowed(data)) {
 		return -EAGAIN;
 	}
-
-#if defined(CONFIG_PTP_CLOCK_SY1XX)
-	if (net_pkt_is_tx_timestamping(pkt) && !sy1xx_mac_ptp_general(pkt)) {
-		return -ENOTSUP;
-	}
-#else
-	if (net_pkt_is_tx_timestamping(pkt)) {
-		return -ENOTSUP;
-	}
-#endif
 
 	if (net_pkt_get_len(pkt) > SY1XX_MAC_MAX_PACKET_LEN) {
 		LOG_ERR("tx buffer overflow");
@@ -953,8 +745,7 @@ static int sy1xx_mac_send(const struct device *dev, struct net_pkt *pkt)
 	return ret;
 }
 
-static int sy1xx_mac_receive_data(const struct device *dev, uint8_t *rx, uint16_t len,
-				  const struct net_ptp_time *timestamp, bool timestamp_valid)
+static int sy1xx_mac_receive_data(const struct device *dev, uint8_t *rx, uint16_t len)
 {
 	struct sy1xx_mac_dev_data *const data = dev->data;
 	struct net_pkt *rx_pkt;
@@ -977,13 +768,6 @@ static int sy1xx_mac_receive_data(const struct device *dev, uint8_t *rx, uint16_
 		return -EINVAL;
 	}
 
-	if (timestamp_valid) {
-		struct net_ptp_time rx_timestamp = *timestamp;
-
-		net_pkt_set_timestamp(rx_pkt, &rx_timestamp);
-		net_pkt_set_rx_timestamping(rx_pkt, true);
-	}
-
 	/* register new packet in stack */
 	if (!sy1xx_mac_traffic_allowed(data)) {
 		net_pkt_unref(rx_pkt);
@@ -1003,18 +787,14 @@ static void sy1xx_mac_rx_thread_entry(void *p1, void *p2, void *p3)
 {
 	const struct device *dev = p1;
 	struct sy1xx_mac_dev_data *const data = dev->data;
-	struct net_ptp_time timestamp;
-	bool timestamp_valid;
 	int ret;
 
 	while (true) {
-		ret = sy1xx_mac_low_level_receive(dev, data->temp.rx, &data->temp.rx_len,
-						  &timestamp, &timestamp_valid);
+		ret = sy1xx_mac_low_level_receive(dev, data->temp.rx, &data->temp.rx_len);
 		if (ret == 0) {
 			/* register a new received frame */
 			if (data->temp.rx_len) {
-				sy1xx_mac_receive_data(dev, data->temp.rx, data->temp.rx_len,
-						       &timestamp, timestamp_valid);
+				sy1xx_mac_receive_data(dev, data->temp.rx, data->temp.rx_len);
 			}
 		} else {
 			/*
@@ -1034,7 +814,6 @@ const struct ethernet_api sy1xx_mac_driver_api = {
 	.iface_api.init = sy1xx_mac_iface_init,
 	.get_capabilities = sy1xx_mac_get_caps,
 	.set_config = sy1xx_mac_set_config,
-	IF_ENABLED(CONFIG_PTP_CLOCK, (.get_ptp_clock = sy1xx_mac_get_ptp_clock,))
 	.send = sy1xx_mac_send,
 	.get_phy = sy1xx_mac_get_phy,
 };
@@ -1048,8 +827,6 @@ const struct ethernet_api sy1xx_mac_driver_api = {
 		.base_addr = DT_INST_REG_ADDR_BY_NAME(n, data),                                    \
 		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n),                                         \
 		.promiscuous_mode = DT_INST_PROP_OR(n, promiscuous_mode, false),                   \
-		IF_ENABLED(CONFIG_PTP_CLOCK,                                                      \
-			   (.ptp_clock = DEVICE_DT_GET(DT_INST_PHANDLE(n, ptp_clock)),))              \
 		.mcfg = NET_ETH_MAC_DT_INST_CONFIG_INIT(n),                                        \
 		.phy_dev = DEVICE_DT_GET(DT_INST_PHANDLE(n, phy_handle))};                         \
                                                                                                    \

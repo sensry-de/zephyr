@@ -12,7 +12,7 @@ config ETH_SY1XX
 
 config ETH_SY1XX_PTP_TX_BIN_TEST
 	bool "Test Sensry SY1XX PTP transmit bins on link-up"
-	depends on ETH_SY1XX && PTP_CLOCK_SY1XX
+	depends on ETH_SY1XX
 	default y
 	help
 	  Send an experimental Ethernet frame from each available PTP TX bin
