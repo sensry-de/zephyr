@@ -12,6 +12,10 @@
 #define SY1XX_TSN_VERSION        0xF000U
 #define SY1XX_TSN_CR             0xF004U
 #define SY1XX_TSN_CR_TQ_TSYNC    0x7U
+#define SY1XX_TSN_TQAV           0x200CU
+#define SY1XX_TSN_TQEM           0x2010U
+#define SY1XX_TSN_MXSDU(n)       (0x2100U + (n) * 4U)
+#define SY1XX_TSN_MXSDU_COUNT   8U
 #define SY1XX_TSYNC_VERSION      0x1000U
 #define SY1XX_TSYNC_CR           0x1004U
 #define SY1XX_TSYNC_SR           0x1008U
