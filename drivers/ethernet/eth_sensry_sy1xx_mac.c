@@ -205,7 +205,6 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 	uint32_t bit = BIT(bin);
 	int64_t deadline = k_uptime_get() + SY1XX_PTP_TX_TIMEOUT_MS;
 	int64_t next_timestamp_log = 0;
-	bool completed = false;
 	bool sent = false;
 
 	while (true) {
@@ -215,18 +214,22 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 
 		if (!sent) {
 			sy1xx_mac_ptp_tx_ack_done(base, bit, done);
-		} else if (!completed && (done & bit) != 0U) {
+		} else if ((done & bit) != 0U) {
 			uint32_t ts_lo = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_LO(bin));
 			uint32_t ts_hi = sys_read32(base + SY1XX_TSYNC_TX_BIN_TS_HI(bin));
 
-			LOG_INF("PTP TX test pass %u bin %u observed DONE=%08x "
+			LOG_INF("PTP TX test pass %u bin %u observed STS=%08x DONE=%08x "
 				"TQAV=%08x TQEM=%08x timestamp=0x%08x%08x",
-				pass, bin, done, sys_read32(base + SY1XX_TSN_TQAV),
+				pass, bin, status, done, sys_read32(base + SY1XX_TSN_TQAV),
 				sys_read32(base + SY1XX_TSN_TQEM), ts_hi, ts_lo);
 			sy1xx_mac_ptp_tx_ack_done(base, bit, done);
-			completed = true;
-			status = sys_read32(base + SY1XX_TSYNC_PTP_TX_STS);
-			done = sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE);
+			LOG_INF("PTP TX test pass %u bin %u succeeded: "
+				"STS=%08x DONE=%08x TQAV=%08x TQEM=%08x",
+				pass, bin, sys_read32(base + SY1XX_TSYNC_PTP_TX_STS),
+				sys_read32(base + SY1XX_TSYNC_PTP_TX_DONE),
+				sys_read32(base + SY1XX_TSN_TQAV),
+				sys_read32(base + SY1XX_TSN_TQEM));
+			return 0;
 		}
 
 		if (sent && now >= next_timestamp_log) {
@@ -238,17 +241,6 @@ static int sy1xx_mac_ptp_tx_test_bin(struct sy1xx_ptp_tx_context *tx, uint32_t p
 				pass, bin, status, done, sys_read32(base + SY1XX_TSN_TQAV),
 				sys_read32(base + SY1XX_TSN_TQEM), ts_hi, ts_lo);
 			next_timestamp_log = now + SY1XX_PTP_TX_TS_LOG_MS;
-		}
-
-		if (completed && ((status & bit) == 0U || now >= deadline)) {
-			if ((status & bit) != 0U) {
-				LOG_WRN("PTP TX test pass %u bin %u STS wait timed out: "
-					"STS=%08x DONE=%08x TQAV=%08x TQEM=%08x",
-					pass, bin, status, done, sys_read32(base + SY1XX_TSN_TQAV),
-					sys_read32(base + SY1XX_TSN_TQEM));
-			}
-			LOG_INF("PTP TX test pass %u bin %u succeeded", pass, bin);
-			return 0;
 		}
 
 		if (now >= deadline) {
