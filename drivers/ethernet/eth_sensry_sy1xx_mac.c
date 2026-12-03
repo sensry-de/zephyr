@@ -348,6 +348,7 @@ static int sy1xx_mac_initialize(const struct device *dev)
 {
 	struct sy1xx_mac_dev_config *cfg = (struct sy1xx_mac_dev_config *)dev->config;
 	struct sy1xx_mac_dev_data *data = (struct sy1xx_mac_dev_data *)dev->data;
+	uint32_t version;
 	int ret;
 
 	data->link_is_up = false;
@@ -360,6 +361,9 @@ static int sy1xx_mac_initialize(const struct device *dev)
 		LOG_ERR("failed to configure pins");
 		return ret;
 	}
+
+	version = sys_read32(cfg->ctrl_addr + SY1XX_MAC_VERSION_REG);
+	LOG_INF("MAC version: 0x%08x", version);
 
 #if defined(CONFIG_ETH_SY1XX_PTP_TX_BIN_TEST)
 	data->ptp_tx.dev = dev;
