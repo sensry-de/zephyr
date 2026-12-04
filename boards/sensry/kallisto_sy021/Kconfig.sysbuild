@@ -1,0 +1,14 @@
+# Copyright (c) 2026 sensry.io
+# SPDX-License-Identifier: Apache-2.0
+
+if BOARD_KALLISTO_SY021_NRF52840_MCUBOOT
+
+choice BOOTLOADER
+	default BOOTLOADER_MCUBOOT
+endchoice
+
+choice MCUBOOT_MODE
+	default MCUBOOT_MODE_SWAP_SCRATCH
+endchoice
+
+endif # BOARD_KALLISTO_SY021_NRF52840_MCUBOOT

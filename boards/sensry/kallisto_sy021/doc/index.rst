@@ -76,7 +76,10 @@ Scratch           0xda000     0x1e000
 Storage           0xf8000     0x08000
 ================  ==========  ==========
 
-MCUboot is disabled by default, and the application links at ``0x0``.
+The default target builds a standalone application at ``0x0``.
+
+Use sysbuild with
+``kallisto_sy021/nrf52840/mcuboot`` to build MCUboot and a signed application.
 
 Programming and Debugging
 *************************
@@ -176,6 +179,18 @@ Build and flash :zephyr:code-sample:`bluetooth_beacon`:
 
 :zephyr:code-sample:`ble_peripheral_hr` advertises a Heart Rate service as
 ``Zephyr Heartrate Sensor``.
+
+Building with MCUboot
+====================
+
+Build and flash :zephyr:code-sample:`hello_world` with MCUboot:
+
+.. zephyr-app-commands::
+   :zephyr-app: samples/hello_world
+   :board: kallisto_sy021/nrf52840/mcuboot
+   :west-args: --sysbuild
+   :goals: build flash
+   :compact:
 
 References
 **********

@@ -7,3 +7,5 @@ board:
   vendor: sensry
   socs:
     - name: nrf52840
+      variants:
+        - name: mcuboot
